@@ -109,7 +109,12 @@ def running_pid():
         return 0
     try:
         os.kill(pid, 0)
-    except OSError:
+        if os.getpgid(pid) != pid:
+            return 0
+    except (OSError, AttributeError):
+        return 0
+    code, comm, _ = run(["ps", "-p", str(pid), "-o", "comm="], timeout=3)
+    if code != 0 or Path(comm.strip()).name != "cloudflared":
         return 0
     return pid
 
@@ -123,11 +128,12 @@ def connectivity(state, installed, running):
         return {"mode": "unavailable", "confidence": "observed"}
     if not running:
         return {"mode": "unavailable", "confidence": "observed"}
+    # PID evidence is process liveness, not edge registration or origin reachability.
     return {
-        "mode": "outbound-tunnel",
+        "mode": "unknown",
         "confidence": "observed",
         "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "evidence": {"source": "cloudflared process", "path": "pid", "transport": "outbound"},
+        "evidence": {"source": "cloudflared process", "path": "process-only", "transport": "outbound"},
     }
 
 
