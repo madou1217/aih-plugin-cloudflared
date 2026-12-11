@@ -99,6 +99,6 @@ The WebUI sends `configure` input to the plugin. Accepted JSON:
 ## Boundaries
 
 - No Electron, WebView, CDP, or stealth.
-- A running outbound tunnel is reported as `outbound-tunnel`; it is not
-  evidence of direct P2P connectivity.
+- A running process is reported as `unknown` with `process-only` evidence.
+  Process liveness does not prove edge registration, origin reachability, or direct P2P connectivity.
 - `install` does not use `sudo`; Homebrew installs run as the current user.
