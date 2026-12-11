@@ -2,20 +2,25 @@
   "manifestVersion": 1,
   "protocolVersion": 1,
   "pluginId": "network.cloudflared",
-  "version": "0.1.5",
+  "version": "0.1.12",
   "engines": {
     "aih": ">=0.0.0"
   },
   "runtime": "process",
-  "entry": "connector.py",
+  "entry": "launcher.js",
   "exec": {
     "argv": [
-      "python3",
-      "connector.py"
+      "node",
+      "launcher.js"
     ]
   },
   "permissions": {
-    "network": [],
+    "network": [
+      "https://api.github.com",
+      "https://github.com",
+      "https://release-assets.githubusercontent.com",
+      "https://objects.githubusercontent.com"
+    ],
     "filesystem": {
       "read": [
         "state"
@@ -25,7 +30,8 @@
       ]
     },
     "secrets": [],
-    "environment": []
+    "environment": [],
+    "installers": true
   },
   "contributes": [
     {

@@ -9,6 +9,10 @@ import json
 import re
 import os
 import shutil
+import platform
+
+if platform.system() == "Windows":
+    import windows_ops
 import signal
 import subprocess
 import sys
@@ -16,7 +20,7 @@ import time
 from pathlib import Path
 
 PLUGIN_ID = "network.cloudflared"
-PLUGIN_VERSION = "0.1.5"
+PLUGIN_VERSION = "0.1.12"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 PID_FILE = STATE_DIR / "cloudflared.pid"
@@ -76,7 +80,7 @@ def command_output(out, err, limit=20):
 
 
 def binary_path():
-    return shutil.which("cloudflared") or ""
+    return (windows_ops.binary(STATE_DIR) if platform.system() == "Windows" else "") or shutil.which("cloudflared") or ""
 
 
 def run(cmd, timeout=20, env=None):
@@ -107,6 +111,8 @@ def running_pid():
         return 0
     if pid <= 0:
         return 0
+    if platform.system() == "Windows":
+        return pid if windows_ops.running(pid, binary_path()) else 0
     try:
         os.kill(pid, 0)
         if os.getpgid(pid) != pid:
@@ -197,6 +203,10 @@ def describe():
                         "hostname": {"type": "string"},
                         "serviceUrl": {"type": "string", "description": "Quick Tunnel 回源地址，默认 http://127.0.0.1:9527"},
                         "quickTunnel": {"type": "string", "description": "填 true 使用免账号 Quick Tunnel"},
+                        "protocol": {"type": "string", "enum": ["auto", "quic", "http2"], "description": "边缘协议；UDP 受限时使用 http2"},
+                        "dnsResolverAddrs": {"type": "string", "description": "可选 DNS 地址及端口，以逗号分隔；避免系统 Fake IP"},
+                        "edgeIPVersion": {"type": "string", "enum": ["auto", "4", "6"]},
+                        "edgeAddresses": {"type": "string", "description": "高级：经可信 DNS 核验的公网 Cloudflare 边缘 IP:7844，以逗号分隔"},
                         "proxyUrl": {"type": "string", "description": "安装/连接使用的 HTTP(S) 或 SOCKS 代理"},
                     },
                 },
@@ -212,7 +222,7 @@ def configure(state, value):
     if isinstance(value, dict):
         if isinstance(value.get("value"), str):
             config["tunnelToken"] = value["value"].strip()
-        for key in ("tunnelToken", "credentialsFile", "hostname", "serviceUrl", "quickTunnel", "proxyUrl"):
+        for key in ("tunnelToken", "credentialsFile", "hostname", "serviceUrl", "quickTunnel", "proxyUrl", "protocol", "dnsResolverAddrs", "edgeIPVersion", "edgeAddresses"):
             if isinstance(value.get(key), str):
                 config[key] = value[key].strip()
     elif isinstance(value, str):
@@ -228,6 +238,14 @@ def install(state):
     binary = binary_path()
     if binary:
         return {"ok": True, "changed": False, "message": "cloudflared 已安装", "status": status_view(state)}
+    if platform.system() == "Windows":
+        try:
+            result = windows_ops.install(STATE_DIR)
+            result["status"] = status_view(state)
+            return result
+        except Exception as exc:
+            log(type(exc).__name__)
+            return {"ok": False, "changed": False, "message": "cloudflared 官方安装失败：" + str(exc)[:160]}
     brew = shutil.which("brew")
     if not brew:
         return {"ok": False, "changed": False, "message": "未找到 Homebrew；请手动安装 cloudflared 后重试"}
@@ -244,6 +262,12 @@ def uninstall(state):
     binary = binary_path()
     if not binary:
         return {"ok": True, "changed": False, "message": "cloudflared 未安装", "status": status_view(state)}
+    if platform.system() == "Windows":
+        owned = windows_ops.binary(STATE_DIR)
+        if not owned:
+            return {"ok": False, "changed": False, "message": "系统 cloudflared 请通过原安装方式卸载"}
+        Path(owned).unlink()
+        return {"ok": True, "changed": True, "message": "cloudflared 已卸载", "status": status_view(state)}
     brew = shutil.which("brew")
     if not brew:
         return {"ok": False, "changed": False, "message": "未找到 Homebrew；请手动卸载 cloudflared"}
@@ -327,7 +351,45 @@ def enable(state):
         if not token and not credentials:
             return {"ok": False, "changed": False, "message": "请先配置 Tunnel Token、credentialsFile，或把 quickTunnel 设为 true", "status": status_view(state)}
         args = [binary, "tunnel", "--no-autoupdate", "run"]
+    protocol = str(config.get("protocol") or "auto")
+    family = str(config.get("edgeIPVersion") or "auto")
+    if protocol not in ("auto", "quic", "http2") or family not in ("auto", "4", "6"):
+        return {"ok": False, "changed": False, "message": "无效的边缘协议或 IP 版本"}
+    import ipaddress
+    edge_addresses = str(config.get("edgeAddresses") or "").strip()
+    if edge_addresses:
+        options = []
+        entries = [entry.strip() for entry in edge_addresses.split(",") if entry.strip()]
+        if not entries or len(entries) > 4:
+            return {"ok": False, "changed": False, "message": "边缘地址最多四个"}
+        for entry in entries:
+            try:
+                host, port = entry.rsplit(":", 1)
+                address = ipaddress.ip_address(host.strip("[]"))
+                if not address.is_global or port != "7844":
+                    raise ValueError()
+            except ValueError:
+                return {"ok": False, "changed": False, "message": "边缘地址需要公网 IP:7844"}
+            options.extend(["--edge", entry])
     env = proxy_env(state)
+    env.update({"TUNNEL_TRANSPORT_PROTOCOL": protocol, "TUNNEL_EDGE_IP_VERSION": family})
+    if edge_addresses:
+        env["TUNNEL_EDGE"] = ",".join(entries)
+    resolvers = str(config.get("dnsResolverAddrs") or "").strip()
+    if resolvers:
+        import ipaddress
+        entries = [entry.strip() for entry in resolvers.split(",") if entry.strip()]
+        if not entries or len(entries) > 4:
+            return {"ok": False, "changed": False, "message": "DNS 地址最多四个"}
+        for entry in entries:
+            try:
+                host, port = entry.rsplit(":", 1)
+                ipaddress.ip_address(host.strip("[]"))
+                if not port.isdigit() or not 1 <= int(port) <= 65535:
+                    raise ValueError()
+            except ValueError:
+                return {"ok": False, "changed": False, "message": "DNS 需要 IP 地址及端口"}
+        env["TUNNEL_DNS_RESOLVER_ADDRS"] = ",".join(entries)
     if token:
         env["TUNNEL_TOKEN"] = token
     elif credentials and not quick:
@@ -341,7 +403,8 @@ def enable(state):
     log_handle = open(LOG_FILE, "wb" if quick else "ab")
     try:
         proc = subprocess.Popen(args, stdout=log_handle, stderr=log_handle, stdin=subprocess.DEVNULL,
-                                start_new_session=True, env={**os.environ, **env})
+                                cwd=STATE_DIR, start_new_session=platform.system() != "Windows", env={**os.environ, **env},
+                                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if platform.system() == "Windows" else 0)
     except OSError as exc:
         log_handle.close()
         return {"ok": False, "changed": False, "message": f"启动失败：{exc}"}
@@ -402,7 +465,9 @@ def enable(state):
 
 def disable(state):
     pid = running_pid()
-    if pid:
+    if pid and platform.system() == "Windows":
+        windows_ops.stop(pid)
+    elif pid:
         try:
             os.killpg(pid, signal.SIGTERM)
         except OSError:
