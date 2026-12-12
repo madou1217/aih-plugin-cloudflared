@@ -102,3 +102,13 @@ The WebUI sends `configure` input to the plugin. Accepted JSON:
 - A running process is reported as `unknown` with `process-only` evidence.
   Process liveness does not prove edge registration, origin reachability, or direct P2P connectivity.
 - `install` does not use `sudo`; Homebrew installs run as the current user.
+
+## Guided connection workspace
+
+The AIH plugin workspace separates connection overview, configuration, and
+diagnostics. The authenticated status projection reports only allowlisted
+non-secret configuration values, configured field names, configuration
+completeness, and whether saved changes still need applying. Secret values
+are never returned. Saving a configuration does not claim that it is active.
+Successful connection application clears the pending flag; failed application
+keeps it visible. Existing state remains compatible with this version.

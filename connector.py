@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 PLUGIN_ID = "network.cloudflared"
-PLUGIN_VERSION = "0.1.12"
+PLUGIN_VERSION = "0.1.16"
 STATE_DIR = Path(os.environ.get("AIH_PLUGIN_STATE_DIR", Path.home() / ".ai_home" / "plugin-state" / PLUGIN_ID))
 STATE_FILE = STATE_DIR / "state.json"
 PID_FILE = STATE_DIR / "cloudflared.pid"
@@ -143,6 +143,31 @@ def connectivity(state, installed, running):
     }
 
 
+def configuration_view(state):
+    config = state.get("config") or {}
+    public = ('credentialsFile', 'hostname', 'serviceUrl', 'quickTunnel', 'tunnelMode', 'protocol', 'dnsResolverAddrs', 'edgeIPVersion', 'edgeAddresses')
+    mode = tunnel_mode(config)
+    return {
+        "values": {key: str(config[key]) for key in public if config.get(key)},
+        "configuredFields": sorted(key for key, value in config.items() if str(value).strip()),
+        "complete": (
+            bool(config.get("tunnelToken")) if mode == "token"
+            else bool(config.get("credentialsFile")) if mode == "credentials"
+            else str(config.get("serviceUrl") or "http://127.0.0.1:9527").startswith(("http://", "https://"))
+        ),
+        "pendingApply": bool(state.get("pendingApply")),
+    }
+
+
+def tunnel_mode(config):
+    mode = str(config.get("tunnelMode") or "").strip()
+    if mode in ("quick", "token", "credentials"):
+        return mode
+    if str(config.get("quickTunnel") or "").lower() in ("true", "1", "yes", "on"):
+        return "quick"
+    return "token" if config.get("tunnelToken") or not config.get("credentialsFile") else "credentials"
+
+
 def status_view(state=None):
     state = state or load_state()
     binary = binary_path()
@@ -162,11 +187,13 @@ def status_view(state=None):
     public_url = str(state.get("publicUrl") or "").strip()
     if not installed:
         message = "未找到 cloudflared，可执行 install 通过 Homebrew 安装"
-    elif running and public_url:
+    elif running and tunnel_mode(state.get("config") or {}) == "quick" and public_url:
         message = "公网地址：" + public_url
     elif not state.get("config"):
         message = "尚未配置 Tunnel Token、配置文件或 Quick Tunnel"
     return {
+        "configuration": configuration_view(state),
+        "links": [{"label": "打开临时分享地址", "url": public_url}] if running and tunnel_mode(state.get("config") or {}) == "quick" and re.fullmatch(r"https://[A-Za-z0-9-]+\.trycloudflare\.com", public_url) else [],
         "installed": installed,
         "enabled": bool(state.get("enabled")),
         "running": running,
@@ -191,6 +218,7 @@ def describe():
                 {"id": "uninstall", "label": "卸载 cloudflared", "confirmation": "required"},
                 {"id": "configure", "label": "配置 Tunnel / 代理", "inputKind": "secret", "confirmation": "required"},
                 {"id": "enable", "label": "启用隧道", "confirmation": "required"},
+                {"id": "restart", "label": "应用配置并重新连接", "confirmation": "required"},
                 {"id": "disable", "label": "停用隧道", "confirmation": "required"},
                 {"id": "probe", "label": "探测隧道状态", "confirmation": "none"},
             ],
@@ -203,6 +231,7 @@ def describe():
                         "hostname": {"type": "string"},
                         "serviceUrl": {"type": "string", "description": "Quick Tunnel 回源地址，默认 http://127.0.0.1:9527"},
                         "quickTunnel": {"type": "string", "description": "填 true 使用免账号 Quick Tunnel"},
+                        "tunnelMode": {"type": "string", "enum": ["token", "quick", "credentials"], "description": "使用哪种隧道配置；切换时保留其他方案的凭据"},
                         "protocol": {"type": "string", "enum": ["auto", "quic", "http2"], "description": "边缘协议；UDP 受限时使用 http2"},
                         "dnsResolverAddrs": {"type": "string", "description": "可选 DNS 地址及端口，以逗号分隔；避免系统 Fake IP"},
                         "edgeIPVersion": {"type": "string", "enum": ["auto", "4", "6"]},
@@ -222,16 +251,18 @@ def configure(state, value):
     if isinstance(value, dict):
         if isinstance(value.get("value"), str):
             config["tunnelToken"] = value["value"].strip()
-        for key in ("tunnelToken", "credentialsFile", "hostname", "serviceUrl", "quickTunnel", "proxyUrl", "protocol", "dnsResolverAddrs", "edgeIPVersion", "edgeAddresses"):
+        for key in ("tunnelToken", "credentialsFile", "hostname", "serviceUrl", "quickTunnel", "tunnelMode", "proxyUrl", "protocol", "dnsResolverAddrs", "edgeIPVersion", "edgeAddresses"):
             if isinstance(value.get(key), str):
                 config[key] = value[key].strip()
     elif isinstance(value, str):
         config["tunnelToken"] = value.strip()
     config = {key: val for key, val in config.items() if val}
+    changed = config != (state.get("config") or {})
+    if changed:
+        state["pendingApply"] = True
     state["config"] = config
     save_state(state)
-    changed = bool(config)
-    return {"ok": True, "changed": changed, "message": "配置已保存" if changed else "配置为空", "status": status_view(state)}
+    return {"ok": True, "changed": changed, "message": "配置已保存；应用配置后生效" if config else "配置已清空", "status": status_view(state)}
 
 
 def install(state):
@@ -339,9 +370,10 @@ def enable(state):
         save_state(state)
         return {"ok": True, "changed": False, "message": "隧道已在运行", "status": status_view(state)}
     config = state.get("config") or {}
-    quick = str(config.get("quickTunnel") or "").strip().lower() in ("1", "true", "yes", "on")
-    token = str(config.get("tunnelToken") or "").strip()
-    credentials = str(config.get("credentialsFile") or "").strip()
+    mode = tunnel_mode(config)
+    quick = mode == "quick"
+    token = str(config.get("tunnelToken") or "").strip() if mode == "token" else ""
+    credentials = str(config.get("credentialsFile") or "").strip() if mode == "credentials" else ""
     if quick:
         service = str(config.get("serviceUrl") or "http://127.0.0.1:9527").strip()
         if not (service.startswith("http://") or service.startswith("https://")):
@@ -452,9 +484,9 @@ def enable(state):
                 text = ""
             return {"ok": False, "changed": False, "message": "cloudflared 启动后立即退出，请检查配置",
                     "output": command_output("", text), "status": status_view(state)}
+    state["pendingApply"] = False
     state["enabled"] = True
-    if public_url:
-        state["publicUrl"] = public_url
+    state["publicUrl"] = public_url if quick else ""
     save_state(state)
     if quick:
         message = ("Quick Tunnel 已启动：" + public_url) if public_url else "Quick Tunnel 已启动，尚未拿到公网地址"
@@ -505,6 +537,11 @@ def operate(action, value):
         return uninstall(state)
     if action == "configure":
         return configure(state, value)
+    if action == "restart":
+        stopped = disable(state)
+        if not stopped.get("ok"):
+            return stopped
+        return enable(load_state())
     if action == "enable":
         return enable(state)
     if action == "disable":
